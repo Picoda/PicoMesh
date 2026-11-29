@@ -33,28 +33,29 @@ static const RadioPreset PRESETS[] = {
 static const int PRESET_COUNT = sizeof(PRESETS) / sizeof(PRESETS[0]);
 
 /*
-struct RegionScopePreset {
-  const char* default_scope_name;
-  uint8_t default_scope_key;
+static const char* const SCOPE_PRESETS[] = {
+  "au",                  // Australia
+  "au-vic",              // Victoria
+  "au-vic-metro",
+  "au-vic-hume",
+  "au-vic-mansfield",
+  "au-vic-bendigo",
+  "au-vic-ballarat",
+  "au-vic-geelong",
+  "au-vic-casey",
+  "au-vic-bright",
+  "au-vic-wbool",
+  "au-vic-ptfairy",
+  "au-vic-gippsland",
+  "au-act",              // Canberra / ACT
+  "au-nsw",              // New South Wales
+  "au-nsw-syd",          // Sydney
+  "au-nsw-ntl",          // Newcastle / Hunter
+  "au-nsw-wol",          // Wollongong / Illawarra
+  "au-nsw-bhs",          // Bathurst
+  "au-nsw-noa",          // Nowra / Shoalhaven
+  "au-qld",              // Queensland
+  "au-sa",               // South Australia
 };
-
-static const RegionScopePreset PRESETS[] = {
-  { "Australia", au },
-  { "Vic", au-vic },
-  { "Vic: Metro", au-vic-metro },
-  { "Vic: Hume", au-vic-hume },
-  { "Vic: Mansfield", au-vic-mansfield },
-  { "Vic: Bendigo", au-vic-bendigo },
-  { "Vic: Ballarat", au-vic-ballarat },
-  { "Vic: Geelong", au-vic-geelong },
-  { "Vic: Casey", au-vic-casey },
-  { "Vic: Bright", au-vic-bright },
-  { "Vic: WBool", au-vic-wbool },
-  { "Vic: PtFairy", au-vic-ptfairy },
-  {"Vic: Gippsland", gippsland },
-  { "CBR: ACT ", au-act },
-  { "NSW", au-nsw },
-  { "NSW: Sydney", au-nsw-syd },
-};
-static const int PRESET_COUNT = sizeof(PRESETS) / sizeof(PRESETS[0]);
+static const int SCOPE_PRESET_COUNT = sizeof(SCOPE_PRESETS) / sizeof(SCOPE_PRESETS[0]);
 */

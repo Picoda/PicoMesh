@@ -8,7 +8,7 @@
 - Compatible with ST7789 (240 X 240) and ST7896S (320 X 240) displays.
 - M5 stack Card KB V.1 keyboard.
 - DS3231 RTC module to keep UI time.
-- [//]: # "MicroSD card module for added flash and storage.(Many ST7896S displays come with an embedded SD card reader)"
+ [//]: # "- MicroSD card module for added flash and storage.(Many ST7896S displays come with an embedded SD card reader)"
 
 ## Wiring and Connection chart:
 
@@ -68,6 +68,7 @@
 - `@` key for mentions and replies in group chats.
 - 5 slots for presaved messages / quick replies
 - Radio presets available for quick switching frequencies to desired location.
+ [//]: # "- Add and create Default Region-scope for the Radio setting and Region scope per channels/chats(https://regions.eastmesh.au/)"
 
 ## Build and Flash
 - clone the repository in you system.
@@ -82,9 +83,10 @@
 > {***Firmware for ST7789 TFT-display}
 
 - All build files are compiled and saved in `.pio` folder
-- Press and hold the `BOOTSEL` while plugging in the RPPico to USB, It will mount as `RPI-RP2` volume drive.
+- Press and hold the `BOOTSEL` while plugging in the RPPico to USB. 
+- Release the `BOOTSEL` when plugged in the computer, It will mount as `RPI-RP2` volume drive.
 - Copy the built `firmware.uf2` files to the `RPI-RP2` drive.
-- The Picomesh UI is independent from the  MeshCore dependencies, keeping your  MeshCore firmware dependencies up-to-date.
+- The Picomesh UI is independent from the  MeshCore dependencies, keeping your  MeshCore firmware up-to-date.
 
 - All UI files are in an independent folder
 
@@ -96,7 +98,7 @@
 
 
 ## PicoMesh TO-DO
-* [ ] Add Default Region-Scope settings.
+* [X] ~~*Add Default Region-Scope settings.*~~ [2026-11-29]
 * [ ]  Add Discover Nodes and Sensors settings.
 * [ ] Contacts Auto-add settings. 
 * [ ] Radio system monitoring and logging tools.

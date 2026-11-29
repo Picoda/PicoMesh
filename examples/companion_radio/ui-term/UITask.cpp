@@ -11,14 +11,23 @@
   extern StdRNG fast_rng;       // defined in main.cpp
 #endif
 #include "CardKB.h"
+#include <Wire.h>
+
+// The RTC module gets its own I2C bus (I2C1 = Wire1) so it shares no pins with the CardKB, which stays on Wire
+// Override with -D PICO_RTC_SDA=.. -D PICO_RTC_SCL=.. in the environment.
+#ifndef PICO_RTC_SDA
+  #define PICO_RTC_SDA 14      // Pico pin 19
+#endif
+#ifndef PICO_RTC_SCL
+  #define PICO_RTC_SCL 7       // Pico pin 10
+#endif
 #include "Ascii.h"
 #include "Presets.h"
+#include "ScopePresets.h"
 
 #define UI_VERSION "PicoMesh UI v1"
 
-/* ------ base64 (channel keys) ------
-Not using <base64.hpp>: that header holds full function bodies and BaseChatMesh.cpp already includes it,
-so a second include here causes "multiple definition" errors at link time.*/
+//------ base64 (channel keys) ------
 
 static const char B64_CHARS[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/,;-_=!@#$%^&*()[]{}.<>|':?`~";
 
@@ -93,12 +102,12 @@ enum Pg : uint8_t {
   PG_AIRTIME,
   PG_SETTINGS, PG_DISPLAY, PG_TIME, PG_TZ, PG_QR_LIST,
   PG_ABOUT, PG_REBOOT,
+  PG_SCOPE, PG_SCOPE_LIST,
   PG_MENTION,
-//  PG_SCOPE
   PG_EDIT
 };
 
-enum EditKind : uint8_t { E_NAME, E_MSG, E_QR, E_CHAN_NEW, E_CHAN_JOIN_NAME, E_CHAN_JOIN_KEY, E_FREQ/*, E_SCOPE*/ };
+enum EditKind : uint8_t { E_NAME, E_MSG, E_QR, E_CHAN_NEW, E_CHAN_JOIN_NAME, E_CHAN_JOIN_KEY, E_FREQ };
 
 // ---------------------------------------------------------------- stored data
 struct Conv {
@@ -150,6 +159,30 @@ struct UiPrefs {
   uint8_t pad;
 };
 
+static const uint8_t E_REGION_NAME = 40;   // edit kind used by the scope pages (the EditKind list is left alone)
+
+// region scope of one contact or channel
+#define SCOPE_MAX   24
+#define SCOPE_MAGIC 0x53434F31UL
+struct ScopeRec {
+  uint8_t kind;          // 1 contact, 2 channel
+  uint8_t mode;          // 1 region `name`, 2 no scope
+  uint8_t id[6];         // first 6 bytes of the contact's public key / the channel's secret
+  char name[31];
+};
+
+// Region scope for ONE send. MeshCore stamps a "flood" with the default scope key, moment the packet is queued,
+// so for the length of that single call the key is swapped for the chat's (all zeros = no scope) and put back when
+struct ScopeSwap {
+  uint8_t* slot;
+  uint8_t saved[16];
+  bool on;
+  ScopeSwap(uint8_t* slot_, bool use, const uint8_t* key16) : slot(slot_), on(use) {
+    if (on) { memcpy(saved, slot, 16); memcpy(slot, key16, 16); }
+  }
+  ~ScopeSwap() { if (on) memcpy(slot, saved, 16); }
+};
+
 struct Stage {             // radio settings being edited, applied explicitly
   float freq, bw;
   uint8_t sf, cr;
@@ -160,7 +193,6 @@ struct Stage {             // radio settings being edited, applied explicitly
 
 static const float BW_LIST[8] = { 15.6f, 20.8f, 31.25f, 41.7f, 62.5f, 125.0f, 250.0f, 500.0f };
 static const int8_t TX_LIST[8] = { 2, 5, 8, 10, 14, 17, 20, 22 };
-//static const uint8_t SCOPE_LIST[8] = { 'au', 'au-act', 'au-nsw', 'au-nsw-syd', 'au-qld', 'au-sa-test', 'au-vic', 'au-vic-metro' };
 static const uint16_t SLEEP_LIST[5] = { 0, 15, 30, 60, 300 };
 static const uint8_t BRIGHT_LIST[4] = { 25, 50, 75, 100 };
 static const char* const QR_DEFAULT[6] = { "OK", "Yes", "No", "On my way", "Thanks", "Call me" };
@@ -173,6 +205,7 @@ struct Ui {
   // input
   CardKB kbd;
   bool kb_present = false;
+  bool rtc_found = false;
 #ifdef TERM_BTN_PIN
   MomentaryButton btn = MomentaryButton(TERM_BTN_PIN, 1000, true, true);   // active low, pull-up
 #endif
@@ -195,6 +228,14 @@ struct Ui {
   const char* send_err = NULL;
   char men[MENTION_MAX][24];
   int men_n = 0;
+
+  // region scope pages
+  ScopeRec scopes[SCOPE_MAX];
+  int scopes_n = 0;
+  uint8_t sc_to = 0;               // what the scope pages edit: 0 the companion's default scope, 1 one chat / channel
+  uint8_t sc_kind = 0;
+  uint8_t sc_id[6];
+  char sc_label[24];
   bool asleep = false;
 
   // working state
@@ -227,9 +268,7 @@ struct Ui {
   int utcOffsetSecs() const { return (int) prefs->tz_offset * 3600; }
   const char* nameForEdit() const { return strcmp(prefs->node_name, "NONAME") == 0 ? "" : prefs->node_name; }
 
-  // The Pico has no clock chip, so after a reboot its time is only right if it was set again (or a DS3231
-  // is fitted). Receivers drop direct messages whose timestamp is older than ones they already saw, so a
-  // wrong clock makes replies silently fail. "Valid" = not older than when this firmware was built.
+  // Pico with DS3231 keeps failing, need to try another module and recheck RTC helpers in this UI.
   static uint32_t buildEpoch() {
     static const char* MON = "JanFebMarAprMayJunJulAugSepOctNovDec";
     char m[4] = { __DATE__[0], __DATE__[1], __DATE__[2], 0 };
@@ -239,6 +278,30 @@ struct Ui {
     int year = atoi(__DATE__ + 7);
     int hh = atoi(__TIME__), mm = atoi(__TIME__ + 3);
     return (uint32_t) (daysFromCivil(year, mon, day) * 86400 + hh * 3600 + mm * 60);
+  }
+  // ---- RTC module (DS3231 at 0x68) on its own I2C bus
+  bool rtcRead(uint8_t reg, uint8_t* out, uint8_t n) {
+    Wire1.beginTransmission(0x68);
+    Wire1.write(reg);
+    if (Wire1.endTransmission() != 0) return false;
+    if (Wire1.requestFrom((uint8_t) 0x68, (size_t) n) != n) return false;
+    for (uint8_t i = 0; i < n; i++) out[i] = Wire1.read();
+    return true;
+  }
+  void rtcInit() {
+    Wire1.setSDA(PICO_RTC_SDA);
+    Wire1.setSCL(PICO_RTC_SCL);
+    Wire1.begin();
+    uint8_t st;
+    rtc_found = rtcRead(0x0F, &st, 1);
+    rtc_clock.begin(Wire1);        // MeshCore's own auto-detect (DS3231 / RV3028 / PCF8563 / RX8130CE), pointed at this bus
+  }
+  void rtcStatus(char* out, size_t n) {                     // one line for the About page
+    uint8_t st, t[2];
+    if (!rtcRead(0x0F, &st, 1)) { rtc_found = false; snprintf(out, n, "RTC none GP%d/GP%d", PICO_RTC_SDA, PICO_RTC_SCL); return; }
+    rtc_found = true;
+    if (st & 0x80) { snprintf(out, n, "RTC 0x68 lost time"); return; }      // oscillator stopped: the time must be set again
+    snprintf(out, n, "RTC 0x68 ok %dC", rtcRead(0x11, t, 2) ? (int) (int8_t) t[0] : 0);
   }
   bool clockValid() { return rtc_clock.getCurrentTime() + 86400UL >= buildEpoch(); }
 
@@ -534,9 +597,9 @@ struct Ui {
   bool startChannel(int conv, const char* text) {
     const Conv& cv = blob.convs[conv];
     ChannelDetails cd;
-    if (!the_mesh.getChannel(cv.chan, cd) || cd.name[0] == 0 , prefs->default_scope_name, 0) return false;
+    if (!the_mesh.getChannel(cv.chan, cd) || cd.name[0] == 0) return false;
     uint32_t ts = rtc_clock.getCurrentTimeUnique();
-    if (!the_mesh.sendGroupMessage(ts, cd.channel, /*prefs->default_scope_name,*/ prefs->node_name, text, strlen(text))) return false;
+    if (!the_mesh.sendGroupMessage(ts, cd.channel, prefs->node_name, text, strlen(text))) return false;
     Msg* m = addMsg(conv, 1, ts, text, 0xFF);
     m->state = 0;                       // channels have no acknowledgement
     return true;
@@ -554,7 +617,12 @@ struct Ui {
       m->state = 1;
       if (m->tries >= 2) the_mesh.resetPathTo(*c);          // route probably stale: fall back to flooding
       uint32_t ack = 0, est = 0;
-      int r = the_mesh.sendMessage(*c, m->ts, m->tries, m->text, ack, est);
+      int r;
+      {
+        uint8_t sk[16];
+        ScopeSwap sw(prefs->default_scope_key, chatScopeKey(m->conv, sk), sk);  // retries keep the chat's scope too
+        r = the_mesh.sendMessage(*c, m->ts, m->tries, m->text, ack, est);
+      }
       if (r == MSG_SEND_FAILED) { m->state = 3; p.active = false; }
       else { rememberAck(&p, ack); p.deadline = millis() + est + 1500; }
       markDirty();
@@ -592,8 +660,130 @@ struct Ui {
     the_mesh.savePrefs();
     radio_driver.setParams(prefs->freq, prefs->bw, prefs->sf, prefs->cr);
     radio_driver.setTxPower(prefs->tx_power_dbm);
-//    radio_driver.setDefaultScope(prefs->default_scope_name);
   }
+  // ============================ region scope ================================
+  // Default scope: the region name put on everything this node floods (kept in the node prefs, applied and saved at
+  // once). Chat scope: a name, or "none", for one contact or channel, kept in /ui_scopes. It is applied by ScopeSwap
+  void scopeKey(const char* name, uint8_t* key16) {
+    char hashtag[40];
+    snprintf(hashtag, sizeof(hashtag), "#%s", name);
+    TransportKeyStore ks;                                   // a fresh store each time: it caches by id, not by name
+    TransportKey k;
+    ks.getAutoKeyFor(0, hashtag, k);
+    memcpy(key16, k.key, 16);
+  }
+  void defaultScopeSet(const char* name) {                  // "" = no default scope
+    memset(prefs->default_scope_name, 0, sizeof(prefs->default_scope_name));
+    memset(prefs->default_scope_key, 0, sizeof(prefs->default_scope_key));
+    if (name[0]) {
+      strncpy(prefs->default_scope_name, name, sizeof(prefs->default_scope_name) - 1);
+      scopeKey(prefs->default_scope_name, prefs->default_scope_key);
+    }
+    the_mesh.savePrefs();
+  }
+  void cleanScopeName(char* s) {                            // "  #au-vic " -> "au-vic"
+    char* q = s;
+    while (*q == ' ' || *q == '#') q++;
+    int n = strlen(q);
+    while (n > 0 && q[n - 1] == ' ') n--;
+    memmove(s, q, n);
+    s[n] = 0;
+  }
+  int scopeIndex(uint8_t kind, const uint8_t* id) {
+    for (int i = 0; i < scopes_n; i++) {
+      if (scopes[i].kind == kind && memcmp(scopes[i].id, id, 6) == 0) return i;
+    }
+    return -1;
+  }
+  void scopesSave() {
+    File f = LittleFS.open("/ui_scopes", "w");
+    if (f) {
+      uint32_t magic = SCOPE_MAGIC, n = (uint32_t) scopes_n;
+      f.write((const uint8_t*) &magic, 4);
+      f.write((const uint8_t*) &n, 4);
+      f.write((const uint8_t*) scopes, sizeof(scopes));
+      f.close();
+    }
+  }
+  void scopesLoad() {
+    scopes_n = 0;
+    memset(scopes, 0, sizeof(scopes));
+    if (LittleFS.exists("/ui_scopes")) {
+      File f = LittleFS.open("/ui_scopes", "r");
+      if (f) {
+        uint32_t magic = 0, n = 0;
+        if (f.read((uint8_t*) &magic, 4) == 4 && f.read((uint8_t*) &n, 4) == 4 && magic == SCOPE_MAGIC && n <= SCOPE_MAX &&
+            f.read((uint8_t*) scopes, sizeof(scopes)) == (int) sizeof(scopes)) scopes_n = (int) n;
+        f.close();
+      }
+    }
+    if (scopes_n == 0) memset(scopes, 0, sizeof(scopes));
+    for (int i = 0; i < scopes_n; i++) scopes[i].name[sizeof(scopes[i].name) - 1] = 0;
+  }
+  bool scopeSet(uint8_t kind, const uint8_t* id, uint8_t mode, const char* name) {   // mode 0 = back to the default
+    int i = scopeIndex(kind, id);
+    if (mode == 0) {
+      if (i >= 0) { scopes[i] = scopes[--scopes_n]; memset(&scopes[scopes_n], 0, sizeof(ScopeRec)); }
+    } else {
+      if (i < 0) { if (scopes_n >= SCOPE_MAX) return false; i = scopes_n++; }
+      scopes[i].kind = kind;
+      scopes[i].mode = mode;
+      memcpy(scopes[i].id, id, 6);
+      memset(scopes[i].name, 0, sizeof(scopes[i].name));
+      if (mode == 1) strncpy(scopes[i].name, name, sizeof(scopes[i].name) - 1);
+    }
+    scopesSave();
+    return true;
+  }
+  bool scopeIdOfConv(int conv, uint8_t& kind, uint8_t* id) {   // how a chat is identified in the scope list
+    const Conv& cv = blob.convs[conv];
+    if (cv.kind == 1) { kind = 1; memcpy(id, cv.key, 6); return true; }
+    ChannelDetails cd;
+    if (!the_mesh.getChannel(cv.chan, cd)) return false;
+    kind = 2;
+    memcpy(id, cd.channel.secret, 6);
+    return true;
+  }
+  bool chatScopeKey(int conv, uint8_t* key16) {              // true = this chat has its own scope (all zeros = none)
+    uint8_t kind, id[6];
+    if (!scopeIdOfConv(conv, kind, id)) return false;
+    int i = scopeIndex(kind, id);
+    if (i < 0) return false;
+    memset(key16, 0, 16);
+    if (scopes[i].mode == 1) scopeKey(scopes[i].name, key16);
+    return true;
+  }
+  bool scopeTargetConv(int conv) {                          // the scope pages will edit this chat
+    sc_to = 1;
+    strncpy(sc_label, blob.convs[conv].name, sizeof(sc_label) - 1);
+    sc_label[sizeof(sc_label) - 1] = 0;
+    return scopeIdOfConv(conv, sc_kind, sc_id);
+  }
+  bool scopeTargetChan(int slot) {                          // ... or this channel, without opening its chat
+    ChannelDetails cd;
+    if (!the_mesh.getChannel(slot, cd)) return false;
+    sc_to = 1;
+    sc_kind = 2;
+    memcpy(sc_id, cd.channel.secret, 6);
+    snprintf(sc_label, sizeof(sc_label), "#%s", cd.name);
+    return true;
+  }
+  void scopeNow(char* out, size_t n) {                      // what the target is set to, for the scope page
+    if (sc_to == 0) { snprintf(out, n, "%s", prefs->default_scope_name[0] ? prefs->default_scope_name : "none"); return; }
+    int i = scopeIndex(sc_kind, sc_id);
+    if (i < 0) snprintf(out, n, "default (%s)", prefs->default_scope_name[0] ? prefs->default_scope_name : "none");
+    else if (scopes[i].mode == 2) snprintf(out, n, "none (global)");
+    else snprintf(out, n, "%s", scopes[i].name);
+  }
+  void scopeChoose(const char* name) {                      // "" = no scope
+    if (sc_to == 0) {
+      defaultScopeSet(name);
+      toast(name[0] ? "Default scope set" : "Default scope off");
+    } else {
+      toast(scopeSet(sc_kind, sc_id, name[0] ? 1 : 2, name) ? "Scope set" : "scope list full");
+    }
+  }
+
   int presetIndexOf(const Stage& s) const {
     for (int i = 0; i < PRESET_COUNT; i++) {
       if (fabsf(PRESETS[i].freq - s.freq) < 0.0005f && PRESETS[i].sf == s.sf &&
@@ -736,11 +926,6 @@ struct Ui {
     store.saveChannels(&the_mesh);
     return true;
   }
-/*  const char* chanName(int slot) {
-    static DefaultRegion default_scope_name[31];
-    if (the_mesh.getChannel(slot, cd)) return cd.name;
-    return "?";
-  }*/
     void deleteChannel(int slot) {
     ChannelDetails cd;
     memset(&cd, 0, sizeof(cd));
@@ -1095,7 +1280,8 @@ static void alignLine(char* dst, const char* src, int width, int right) {
       snprintf(b, sizeof(b), "SF   %d", (int) st.sf);                          item(4, b);
       snprintf(b, sizeof(b), "CR   4/%d", (int) st.cr);                        item(5, b);
       snprintf(b, sizeof(b), "TX   %d dBm", (int) st.tx);                      item(6, b);
-      if (stageDiffers()) item(7, "Apply changes");
+      snprintf(b, sizeof(b), "Scope %s", prefs->default_scope_name[0] ? prefs->default_scope_name : "none");   item(7, b);
+      if (stageDiffers()) item(8, "Apply changes");
       foot(stageDiffers() ? "not applied yet" : "0-back");
       break; }
 
@@ -1181,6 +1367,7 @@ static void alignLine(char* dst, const char* src, int width, int right) {
       item(2, "Quick reply");
       item(3, "Resend last failed");
       item(4, "Clear this chat");
+      item(5, "Region scope");
       foot("0-back");
       break; }
 
@@ -1278,9 +1465,9 @@ static void alignLine(char* dst, const char* src, int width, int right) {
     case PG_CHAN_ITEM:
       snprintf(b, sizeof(b), "#%s", chanName(cur_chan));
       title(b);
-      item(0, "Open chat");
-//      item(2, "Set Region Scope");
-      if (cur_chan != 0) item(2, "Delete channel");
+      item(1, "Open chat");
+      item(2, "Region scope");
+      if (cur_chan != 0) item(3, "Delete channel");
       foot("0-back");
       break;
 
@@ -1413,6 +1600,8 @@ static void alignLine(char* dst, const char* src, int width, int right) {
       display.pageLine(b, TERM_WHITE);
       snprintf(b, sizeof(b), "Clock %s", clockValid() ? "ok" : "NOT SET");
       display.pageLine(b, clockValid() ? TERM_WHITE : TERM_ORANGE);
+      rtcStatus(b, sizeof(b));
+      display.pageLine(b, rtc_found ? TERM_WHITE : TERM_ORANGE);
       display.pageLine(UI_VERSION, TERM_GREY);
       foot("0-back");
       break; }
@@ -1423,6 +1612,36 @@ static void alignLine(char* dst, const char* src, int width, int right) {
       item(1, "Reboot now");
       foot("0-cancel");
       break;
+
+    case PG_SCOPE: {
+      title("== REGION SCOPE ==");
+      display.pageLine(sc_to == 0 ? "Companion default" : sc_label, TERM_GREY);
+      char cur[40];
+      scopeNow(cur, sizeof(cur));
+      display.pageLine(cur, TERM_CYAN);
+      if (sc_to == 0) {
+        item(1, "No default scope");
+        item(2, "Pick a preset");
+        item(3, "Type a name");
+      } else {
+        item(1, "Use default");
+        item(2, "No scope (global)");
+        item(3, "Pick a preset");
+        item(4, "Type a name");
+      }
+      foot("0-back");
+      break; }
+
+    case PG_SCOPE_LIST: {
+      title("== SCOPE PRESETS ==");
+      int np = onPage(SCOPE_PRESET_COUNT, LP);
+      if (sel >= np) sel = 0;
+      for (int d = 0; d < np; d++) {
+        snprintf(b, sizeof(b), "%c%d %s", sel == d ? '>' : ' ', d + 1, SCOPE_PRESETS[list_pg * LP + d]);
+        display.pageLine(b, TERM_WHITE, sel == d);
+      }
+      foot(SCOPE_PRESET_COUNT > LP ? "<7/8> 0-back" : "0-back");
+      break; }
 
     case PG_MENTION: {
       title("== MENTION ==");
@@ -1510,7 +1729,12 @@ static void alignLine(char* dst, const char* src, int width, int right) {
     bool direct = (blob.convs[cur_conv].kind == 1);
     if (direct && !clockValid()) { toast("set the clock first"); return; }
     send_err = NULL;
-    bool ok = direct ? startDirect(cur_conv, text) : startChannel(cur_conv, text);
+    bool ok;
+    {
+      uint8_t sk[16];
+      ScopeSwap sw(prefs->default_scope_key, chatScopeKey(cur_conv, sk), sk);   // this chat's region scope, while it is sent
+      ok = direct ? startDirect(cur_conv, text) : startChannel(cur_conv, text);
+    }
     thr_off = 0;
     if (ok) render(); else toast(send_err ? send_err : "send failed");
   }
@@ -1622,6 +1846,13 @@ static void alignLine(char* dst, const char* src, int width, int right) {
         if (addChannelKey(tmp_name, ebuf)) { render(); toast("Channel added"); }
         else toast("bad key or full");
         break;
+      case E_REGION_NAME: {
+        char nm[31];
+        strncpy(nm, ebuf, sizeof(nm) - 1);
+        nm[sizeof(nm) - 1] = 0;
+        cleanScopeName(nm);
+        if (nm[0]) scopeChoose(nm); else render();
+        break; }
     }
   }
 
@@ -1676,7 +1907,7 @@ static void alignLine(char* dst, const char* src, int width, int right) {
       break;
 
     case PG_RADIO:
-      c = menuInput(k, stageDiffers() ? 7 : 6);
+      c = menuInput(k, stageDiffers() ? 8 : 7);
       if (c == -1) back();
       else if (c == 0) open(PG_PRESETS);
       else if (c == 1) open(PG_FREQ);
@@ -1684,7 +1915,8 @@ static void alignLine(char* dst, const char* src, int width, int right) {
       else if (c == 3) open(PG_SF);
       else if (c == 4) open(PG_CR);
       else if (c == 5) open(PG_TX);
-      else if (c == 6) { stageApply(); sel = 0; toast("Radio applied"); }
+      else if (c == 6) { sc_to = 0; open(PG_SCOPE); }
+      else if (c == 7) { stageApply(); sel = 0; toast("Radio applied"); }
       break;
     case PG_PRESETS:
       c = listInput(k, onPage(PRESET_COUNT, LP), PRESET_COUNT, LP);
@@ -1752,12 +1984,13 @@ static void alignLine(char* dst, const char* src, int width, int right) {
       else if (k == TK_PREV) { thr_off = (thr_off > 0) ? thr_off - 1 : (cnt > 0 ? cnt - 1 : 0); render(); }
       break; }
     case PG_THREAD_ACT:
-      c = menuInput(k, 4);
+      c = menuInput(k, 5);
       if (c == -1) back();
       else if (c == 0) { popToThread(); startEdit(E_MSG, "Message", "", MSG_TEXT, PG_THREAD); }
       else if (c == 1) open(PG_QUICK);
       else if (c == 2) { popToThread(); resendFailed(); }
       else if (c == 3) { popToThread(); clearChat(); render(); }
+      else if (c == 4) { if (scopeTargetConv(cur_conv)) open(PG_SCOPE); else toast("channel not found"); }
       break;
     case PG_QUICK:
       c = menuInput(k, 6);
@@ -1823,7 +2056,7 @@ static void alignLine(char* dst, const char* src, int width, int right) {
       }
       break; }
     case PG_CHAN_ITEM:
-      c = menuInput(k, cur_chan != 0 ? 2 : 1);
+      c = menuInput(k, cur_chan != 0 ? 3 : 2);
       if (c == -1) back();
       else if (c == 0) {
         cur_conv = convForChannel(cur_chan, chanName(cur_chan));
@@ -1832,7 +2065,8 @@ static void alignLine(char* dst, const char* src, int width, int right) {
         updateStatus();
         open(PG_THREAD);
       }
-      else if (c == 1) open(PG_CHAN_DEL);
+      else if (c == 1) { if (scopeTargetChan(cur_chan)) open(PG_SCOPE); else toast("channel not found"); }
+      else if (c == 2) open(PG_CHAN_DEL);
       break;
     case PG_CHAN_DEL:
       c = menuInput(k, 1);
@@ -1908,6 +2142,29 @@ static void alignLine(char* dst, const char* src, int width, int right) {
       c = menuInput(k, 1);
       if (c == -1) back();
       else if (c == 0) { flushBlob(true); delay(100); board.reboot(); }
+      break;
+
+    case PG_SCOPE:
+      c = menuInput(k, sc_to == 0 ? 3 : 4);
+      if (c == -1) back();
+      else if (sc_to == 0) {
+        if (c == 0) scopeChoose("");
+        else if (c == 1) open(PG_SCOPE_LIST);
+        else if (c == 2) startEdit(E_REGION_NAME, "Region name", prefs->default_scope_name, 30, PG_SCOPE);
+      } else {
+        if (c == 0) { scopeSet(sc_kind, sc_id, 0, ""); toast("Using the default"); }
+        else if (c == 1) { scopeSet(sc_kind, sc_id, 2, ""); toast("No scope (global)"); }
+        else if (c == 2) open(PG_SCOPE_LIST);
+        else if (c == 3) {
+          int i = scopeIndex(sc_kind, sc_id);
+          startEdit(E_REGION_NAME, "Region name", (i >= 0 && scopes[i].mode == 1) ? scopes[i].name : "", 30, PG_SCOPE);
+        }
+      }
+      break;
+    case PG_SCOPE_LIST:
+      c = listInput(k, onPage(SCOPE_PRESET_COUNT, LP), SCOPE_PRESET_COUNT, LP);
+      if (c == -1) back();
+      else if (c >= 0) { scopeChoose(SCOPE_PRESETS[list_pg * LP + c]); back(); }
       break;
 
     case PG_MENTION:
@@ -2022,11 +2279,13 @@ static void alignLine(char* dst, const char* src, int width, int right) {
     loadUiPrefs();
     loadQuick();
     loadBlob();
+    scopesLoad();
     display.setRotation(up.rot);
     display.setBrightness(up.bright);
     display.setFont(up.font, up.fsize);
     display.setTheme(up.theme);
     kb_present = kbd.begin(Wire);
+    rtcInit();
 #ifdef TERM_BTN_PIN
     btn.begin();
 #endif
