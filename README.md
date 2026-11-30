@@ -8,6 +8,7 @@
 - Compatible with ST7789 (240 X 240) and ST7896S (320 X 240) displays.
 - M5 stack Card KB V.1 keyboard.
 - DS3231 RTC module to keep UI time.
+ 
  [//]: # "- MicroSD card module for added flash and storage.(Many ST7896S displays come with an embedded SD card reader)"
 
 ## Wiring and Connection chart:
@@ -68,7 +69,7 @@
 - `@` key for mentions and replies in group chats.
 - 5 slots for presaved messages / quick replies
 - Radio presets available for quick switching frequencies to desired location.
- [//]: # "- Add and create Default Region-scope for the Radio setting and Region scope per channels/chats(https://regions.eastmesh.au/)"
+- Add and create Default Region-scope for the Radio setting and Region scope per channels/chats(https://regions.eastmesh.au/)"
 
 ## Build and Flash
 - clone the repository in you system.

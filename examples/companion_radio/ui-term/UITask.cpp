@@ -251,7 +251,7 @@ struct Ui {
   int qr_edit = 0;
   char tmp_name[32];
   char tmp_key[48];
-  int tm[5];                       // time editor: year, month, day, hour, minute
+  int tm[5];                       // time editor: day, month, year, hour, minute
   int tm_field = 0;
 
   // text entry
@@ -1063,11 +1063,11 @@ struct Ui {
     render();
   }
 
-  // ================================================================ status bar
+  // ============================== status bar ======================================== 
   void updateStatus() {
     char r[16];
-    int y, mo, d, h, mi;
-    localTime(y, mo, d, h, mi);
+    int d, mo, y, h, mi;
+    localTime(d, mo, y, h, mi);
     int u = totalUnread();
     int n = 0;
     if (u) n += snprintf(r + n, sizeof(r) - n, "*%d ", u > 99 ? 99 : u);
@@ -1084,7 +1084,7 @@ struct Ui {
     snprintf(b, n, "%02d:%02d", s / 3600, (s % 3600) / 60);
   }
 
-  // ============================chat thread drawing==================================== 
+  // ============================chat thread drawing=================================== 
   int wrapInto(char out[][TERM_COLS_MAX + 1], int max_lines, const char* text) {
     int w = display.columns() - 1;
     if (w < 8) w = 8;
@@ -1182,7 +1182,7 @@ static void alignLine(char* dst, const char* src, int width, int right) {
 
     case PG_SPLASH: {
       bool big = display.columns() >= 30;
-      bool sml = display.columns() <= 20;
+      bool sml = display.columns() == 20;
       int n = sml ? ICON_PICOMESH_N : ICON_PICOMESH_N;
       const char* const* lg = sml ? ICON_PICOMESH : ICON_PICOMESH;
       display.pageLine("", TERM_WHITE);
@@ -1228,9 +1228,9 @@ static void alignLine(char* dst, const char* src, int width, int right) {
 
     case PG_ONB_TIME: {
       title("== 3/3 TIME ==");
-      int y, mo, d, h, mi;
-      localTime(y, mo, d, h, mi);
-      snprintf(b, sizeof(b), "%04d-%02d-%02d %02d:%02d", y, mo, d, h, mi);
+      int d, mo, y, h, mi;
+      localTime(d, mo, y, h, mi);
+      snprintf(b, sizeof(b), "%02d-%02d-%04d %02d:%02d", d, mo, y, h, mi);
       display.pageLine(b, TERM_YELLOW);
       snprintf(b, sizeof(b), "UTC%+d", (int) prefs->tz_offset);
       display.pageLine(b, TERM_GREY);
@@ -1546,13 +1546,13 @@ static void alignLine(char* dst, const char* src, int width, int right) {
 
     case PG_TIME: {
       title("== SET TIME ==");
-      static const char* const names[5] = { "year", "month", "day", "hour", "minute" };
+      static const char* const names[5] = { "day", "month", "year", "hour", "minute" };
       char ln[24];
-      snprintf(ln, sizeof(ln), "%04d-%02d-%02d %02d:%02d", tm[0], tm[1], tm[2], tm[3], tm[4]);
+      snprintf(ln, sizeof(ln), "%02d-%02d-%04d %02d:%02d", tm[0], tm[1], tm[2], tm[3], tm[4]);
       display.pageLine(ln, TERM_YELLOW);
       // marker under the active field
-      static const int pos[5] = { 0, 5, 8, 11, 14 };
-      static const int wid[5] = { 4, 2, 2, 2, 2 };
+      static const int pos[5] = { 0, 3, 6, 11, 14 };
+      static const int wid[5] = { 2, 2, 4, 2, 2 };
       char mk[24];
       memset(mk, ' ', sizeof(mk));
       for (int i = 0; i < wid[tm_field]; i++) mk[pos[tm_field] + i] = '^';
@@ -1774,8 +1774,8 @@ static void alignLine(char* dst, const char* src, int width, int right) {
   }
 
   void timeLoad() {
-    localTime(tm[0], tm[1], tm[2], tm[3], tm[4]);
-    if (tm[0] < 2024) tm[0] = 2024;
+    localTime(tm[2], tm[1], tm[0], tm[3], tm[4]);
+    if (tm[2] < 2025) tm[2] = 2025;
     tm_field = 0;
   }
   static int daysIn(int y, int m) {
@@ -1784,18 +1784,51 @@ static void alignLine(char* dst, const char* src, int width, int right) {
     return D[(m - 1) % 12];
   }
   void timeAdj(int delta) {
-    static const int lo[5] = { 2024, 1, 1, 0, 0 };
-    static const int hi[5] = { 2099, 12, 31, 23, 59 };
+    static const int lo[5] = { 1, 1, 2025, 0, 0 };
+    static const int hi[5] = { 31, 12, 2099, 23, 59 };
     int f = tm_field;
     tm[f] += delta;
     if (tm[f] > hi[f]) tm[f] = lo[f];
     if (tm[f] < lo[f]) tm[f] = hi[f];
-    int dm = daysIn(tm[0], tm[1]);
-    if (tm[2] > dm) tm[2] = dm;
+    int dm = daysIn(tm[2], tm[1]);
+    if (tm[0] > dm) tm[0] = dm;
     render();
   }
-  void timeSave() {
-    int64_t days = daysFromCivil(tm[0], tm[1], tm[2]);
+  void timeDigit(int digit) {
+    static int entryField = -1;
+    static int digits = 0;
+    static int value = 0;
+
+    static const int width[5] = {2,2,4,2,2,};
+    static const int lo[5] = { 1, 1, 2025, 0, 0 };
+    static const int hi[5] = { 31, 12, 2099, 23, 59 };
+    int f = tm_field;
+    if (digit < 0 || digit > 9 || f < 0 || f >= 5)
+    return;
+    if (entryField != f || digits >= width[f]) {
+        entryField = f;
+        digits = 0;
+        value = 0;
+    }
+ value = value * 10 + digit;
+    digits++;
+
+    if (digits == width[f]) {
+        if (value < lo[f]) value = lo[f];
+        if (value > hi[f]) value = hi[f];
+
+        tm[f] = value;
+
+        int dm = daysIn(tm[2], tm[1]);
+        if (tm[0] > dm) tm[0] = dm;
+
+        digits = 0;  // next digit starts a new entry for this field
+    }
+
+    render();
+} 
+    void timeSave() {
+    int64_t days = daysFromCivil(tm[2], tm[1], tm[0]);
     int64_t t = days * 86400 + tm[3] * 3600 + tm[4] * 60 - utcOffsetSecs();
     if (t < 0) t = 0;
     rtc_clock.setCurrentTime((uint32_t) t);
@@ -2118,9 +2151,11 @@ static void alignLine(char* dst, const char* src, int width, int right) {
       else if (c == 5) { up.theme = (up.theme + 1) % THEME_COUNT; display.setTheme(up.theme); saveUiPrefs(); render(); }
       break;
     case PG_TIME:
-      if (k == TK_ESC || k == '0') back();
-      else if (k == TK_UP || k == TK_NEXT) timeAdj(+1);
+      if (k == TK_ESC /*|| k == '0'*/) back();
+      else if (k == TK_UP || k == TK_NEXT ) timeAdj(+1);
       else if (k == TK_DOWN || k == TK_PREV) timeAdj(-1);
+      else if (k >= '0' && k <= '9') { timeDigit(k - '0');
+    }
       else if (k == TK_LEFT) { if (tm_field > 0) { tm_field--; render(); } }
       else if (k == TK_ENTER || k == TK_RIGHT) {
         if (tm_field < 4) { tm_field++; render(); }
