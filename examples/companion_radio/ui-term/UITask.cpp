@@ -21,6 +21,9 @@
 #ifndef PICO_RTC_SCL
   #define PICO_RTC_SCL 7       // Pico pin 10
 #endif
+#ifndef PICO_RTC_HZ
+  #define PICO_RTC_HZ 10000    // slow on purpose: a module made for the Pi has no pull-up resistors of its own and the
+#endif                         // Pico's internal ones are weak; use 100000 once real pull-ups (4.7k to 3V3) are fitted
 #include "Ascii.h"
 #include "Presets.h"
 #include "ScopePresets.h"
@@ -29,7 +32,7 @@
 
 //------ base64 (channel keys) ------
 
-static const char B64_CHARS[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/,;-_=!@#$%^&*()[]{}.<>|':?`~";
+static const char B64_CHARS[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/,;-_=!@#$%^&'*()[]{}.<>|':?`~";
 
 static int b64Encode(const uint8_t* in, int n, char* out) {          // NUL-terminated, returns length
   int o = 0;
@@ -73,13 +76,13 @@ static int b64Decode(const char* in, uint8_t* out, int max_out) {    // returns 
   return o;
 }
 
-// ---------------------------------------------------------------- limits (all static memory)
+// ------------------------- limits for static memory ---------------------------------------
 #define CONV_MAX    20
 #define MSG_MAX     70
 #define MSG_TEXT    150
 #define PEND_MAX    20
 #define RETRY_MAX   5
-#define LP          6               // list items per page (keys 1-6, 7 previous, 8 next)
+#define LP          9               // list items per page (keys 1-9 List select, arrow keys -left = previous, right = next)
 #define EDIT_MAX    MSG_TEXT
 #define NO_CONV     0xFF
 #define MENTION_MAX 12
@@ -101,6 +104,7 @@ enum Pg : uint8_t {
   PG_CHANNELS, PG_CHAN_ITEM, PG_CHAN_DEL, PG_CHAN_KEY_SHOW,
   PG_AIRTIME,
   PG_SETTINGS, PG_DISPLAY, PG_TIME, PG_TZ, PG_QR_LIST,
+  PG_STORAGE, PG_STORAGE_CONFIRM,
   PG_ABOUT, PG_REBOOT,
   PG_SCOPE, PG_SCOPE_LIST,
   PG_MENTION,
@@ -206,6 +210,8 @@ struct Ui {
   CardKB kbd;
   bool kb_present = false;
   bool rtc_found = false;
+  bool rtc_bound = false;          // MeshCore's RTC auto-detect has been pointed at the chip
+  unsigned long rtc_next = 0;
 #ifdef TERM_BTN_PIN
   MomentaryButton btn = MomentaryButton(TERM_BTN_PIN, 1000, true, true);   // active low, pull-up
 #endif
@@ -226,6 +232,7 @@ struct Ui {
   unsigned long splash_until = 0, toast_until = 0, last_input = 0, next_status = 0;
   char toast_txt[28];
   const char* send_err = NULL;
+  int storage_act = 0;             // 1 = chats, 2 = cache, 3 = both (what the confirm page will delete)
   char men[MENTION_MAX][24];
   int men_n = 0;
 
@@ -288,13 +295,46 @@ struct Ui {
     for (uint8_t i = 0; i < n; i++) out[i] = Wire1.read();
     return true;
   }
+  bool rtcDetect() {                                        // true once the chip answers
+    uint8_t st;
+    if (!rtcRead(0x0F, &st, 1)) return false;
+    rtc_found = true;
+    rtc_clock.begin(Wire1);        // MeshCore's own auto-detect (DS3231 / RV3028 / PCF8563 / RX8130CE), pointed at this bus
+    rtc_bound = true;
+    return true;
+  }
   void rtcInit() {
     Wire1.setSDA(PICO_RTC_SDA);
     Wire1.setSCL(PICO_RTC_SCL);
+    Wire1.setClock(PICO_RTC_HZ);
     Wire1.begin();
-    uint8_t st;
-    rtc_found = rtcRead(0x0F, &st, 1);
-    rtc_clock.begin(Wire1);        // MeshCore's own auto-detect (DS3231 / RV3028 / PCF8563 / RX8130CE), pointed at this bus
+    for (int i = 0; i < 5 && !rtcDetect(); i++) delay(20);
+  }
+  void rtcTick() {                                          // keep looking until the chip has answered (late power-up, loose wire)
+    if (rtc_bound || millis() < rtc_next) return;
+    rtc_next = millis() + 5000;
+    rtcDetect();
+  }
+  static int rtcBcd(uint8_t v) { return (v >> 4) * 10 + (v & 15); }
+  bool rtcChipEpoch(uint32_t& out) {                        // the chip's own time (UTC), read straight from its registers
+    uint8_t r[7];
+    if (!rtcRead(0x00, r, 7)) return false;
+    int sec = rtcBcd(r[0] & 0x7F), mi = rtcBcd(r[1] & 0x7F);
+    int hr = (r[2] & 0x40) ? (rtcBcd(r[2] & 0x1F) % 12 + ((r[2] & 0x20) ? 12 : 0)) : rtcBcd(r[2] & 0x3F);
+    int day = rtcBcd(r[4] & 0x3F), mon = rtcBcd(r[5] & 0x1F), yr = 2000 + rtcBcd(r[6]);
+    if (mon < 1 || mon > 12 || day < 1 || day > 31 || hr > 23 || mi > 59 || sec > 59) return false;   // garbage on the bus
+    out = (uint32_t) (daysFromCivil(yr, mon, day) * 86400 + hr * 3600 + mi * 60 + sec);
+    return true;
+  }
+  bool rtcDetail(char* a, size_t na, char* b, size_t nb) {  // two About lines: what the chip says, and whether MeshCore reads it
+    uint32_t chip;
+    if (!rtcChipEpoch(chip)) { snprintf(a, na, "Chip: no reply"); snprintf(b, nb, "%s", "Mesh: fallback clock"); return false; }
+    uint32_t sd = chip % 86400;
+    snprintf(a, na, "Chip %02u:%02u:%02u UTC", (unsigned) (sd / 3600), (unsigned) ((sd % 3600) / 60), (unsigned) (sd % 60));
+    int64_t diff = (int64_t) rtc_clock.getCurrentTime() - (int64_t) chip;
+    bool same = diff >= -5 && diff <= 5;
+    snprintf(b, nb, "%s", same ? "Mesh reads the RTC" : "Mesh NOT using RTC");
+    return same;
   }
   void rtcStatus(char* out, size_t n) {                     // one line for the About page
     uint8_t st, t[2];
@@ -304,6 +344,60 @@ struct Ui {
     snprintf(out, n, "RTC 0x68 ok %dC", rtcRead(0x11, t, 2) ? (int) (int8_t) t[0] : 0);
   }
   bool clockValid() { return rtc_clock.getCurrentTime() + 86400UL >= buildEpoch(); }
+
+  // -------------------------- flash storage management ------------------------------------
+  //only deletes cached files and messages in flash, does not perform factory reset on radio.
+  static void fmtSize(char* out, size_t n, uint32_t bytes) {
+    if (bytes < 1024) snprintf(out, n, "%uB", (unsigned) bytes);
+    else snprintf(out, n, "%u.%uK", (unsigned) (bytes / 1024), (unsigned) ((bytes % 1024) * 10 / 1024));
+  }
+  void chatCounts(int& convs, int& msgs) {
+    convs = 0; msgs = 0;
+    for (int i = 0; i < CONV_MAX; i++) { if (blob.convs[i].kind) convs++; }
+    for (int i = 0; i < MSG_MAX; i++) { if (blob.msgs[i].seq) msgs++; }
+  }
+  void cacheStats(uint32_t& files, uint32_t& bytes) {      // the advert blobs the data store keeps in /bl
+    files = 0; bytes = 0;
+    File root = store.openRead("/bl");
+    if (!root) return;
+    File f = root.openNextFile();
+    while (f) {
+      if (!f.isDirectory()) { files++; bytes += (uint32_t) f.size(); }
+      f = root.openNextFile();
+    }
+    root.close();
+  }
+  void clearChats() {
+    LittleFS.remove("/ui_msgs");
+    memset(&blob, 0, sizeof(blob));
+    blob.magic = BLOB_MAGIC;
+    blob.seq_next = 1;
+    for (int i = 0; i < PEND_MAX; i++) pend[i].active = false;
+    dirty_blob = false;                                    // nothing left to save
+    cur_conv = NO_CONV;
+    thr_off = 0;
+    updateStatus();
+  }
+  void clearCache() {
+    for (int pass = 0; pass < 64; pass++) {                // collect a few names, delete them, repeat until empty
+      char names[8][20];
+      int n = 0;
+      File root = store.openRead("/bl");
+      if (!root) return;
+      File f = root.openNextFile();
+      while (f && n < 8) {
+        if (!f.isDirectory()) { strncpy(names[n], f.name(), 19); names[n][19] = 0; n++; }
+        f = root.openNextFile();
+      }
+      root.close();
+      if (n == 0) return;
+      for (int i = 0; i < n; i++) {
+        char path[32];
+        snprintf(path, sizeof(path), "/bl/%s", names[i]);
+        LittleFS.remove(path);
+      }
+    }
+  }
 
   static void civilFromDays(int64_t z, int& y, int& m, int& d) {      // days since 1970-01-01
     z += 719468;
@@ -1135,8 +1229,23 @@ static void alignLine(char* dst, const char* src, int width, int right) {
       char clk[8], hdr[TERM_COLS_MAX + 1];
       fmtClock(clk, sizeof(clk), m->ts);
       uint16_t hcol;
+      const char* body = m->text;
       if (m->dir == 0) {
-        snprintf(hdr, sizeof(hdr), "<%s %s", cv.name, clk);
+        // In a channel, text arrives as "sender: message" and the channel name is already the page title,
+        // so the header shows the sender (like a direct message shows the contact) and the body is just the message.
+        const char* who = cv.name;
+        char sender[30];
+        if (cv.kind == 2) {
+          const char* colon = strstr(m->text, ": ");
+          int l = colon ? (int) (colon - m->text) : 0;
+          if (l > 0 && l < (int) sizeof(sender)) {
+            memcpy(sender, m->text, l);
+            sender[l] = 0;
+            who = sender;
+            body = colon + 2;
+          }
+        }
+        snprintf(hdr, sizeof(hdr), "< %s %s >", who, clk);
         hcol = TERM_CYAN;
       } else {
         const char* stt = "";
@@ -1153,7 +1262,7 @@ static void alignLine(char* dst, const char* src, int width, int right) {
         snprintf(hdr, sizeof(hdr), ">Me %s%s", clk, stt);
       }
       strncpy(blk[bl], hdr, TERM_COLS_MAX); blk[bl][TERM_COLS_MAX] = 0; bl++;
-      bl += wrapInto(&blk[bl], 9, m->text);
+      bl += wrapInto(&blk[bl], 9, body);
       int room = cap - filled;
       int take = bl > room ? room : bl;
       int start = bl - take;                          // keep the bottom part if the block does not fit
@@ -1602,9 +1711,49 @@ static void alignLine(char* dst, const char* src, int width, int right) {
       display.pageLine(b, clockValid() ? TERM_WHITE : TERM_ORANGE);
       rtcStatus(b, sizeof(b));
       display.pageLine(b, rtc_found ? TERM_WHITE : TERM_ORANGE);
+      char rt[40];
+      bool mesh_ok = rtcDetail(b, sizeof(b), rt, sizeof(rt));
+      display.pageLine(b, rtc_found ? TERM_WHITE : TERM_ORANGE);
+      display.pageLine(rt, mesh_ok ? TERM_WHITE : TERM_ORANGE);
       display.pageLine(UI_VERSION, TERM_GREY);
+      foot("1-Storage 0-back");
+      break; }
+
+    case PG_STORAGE: {
+      title("== STORAGE ==");
+      uint32_t used = store.getStorageUsedKb(), total = store.getStorageTotalKb();
+      snprintf(b, sizeof(b), "Flash %uK of %uK", (unsigned) used, (unsigned) total);
+      display.pageLine(b, TERM_WHITE);
+      snprintf(b, sizeof(b), "Free  %uK", (unsigned) (total > used ? total - used : 0));
+      display.pageLine(b, TERM_WHITE);
+      int nc, nm;
+      chatCounts(nc, nm);
+      snprintf(b, sizeof(b), "Chats %d, %d msgs", nc, nm);
+      display.pageLine(b, TERM_WHITE);
+      uint32_t cf, cb;
+      char sz[12];
+      cacheStats(cf, cb);
+      fmtSize(sz, sizeof(sz), cb);
+      snprintf(b, sizeof(b), "Cache %s (%u)", sz, (unsigned) cf);
+      display.pageLine(b, TERM_WHITE);
+      display.pageLine("Kept: radio, name,", TERM_GREY);
+      display.pageLine("channels, settings", TERM_GREY);
+      item(1, "Clear chats");
+      item(2, "Clear cache");
+      item(3, "Clear both");
       foot("0-back");
       break; }
+ 
+    case PG_STORAGE_CONFIRM:
+      title("== DELETE? ==");
+      display.pageLine(storage_act == 1 ? "All chats, unread" : storage_act == 2 ? "Cached adverts" : "Chats and cache", TERM_ORANGE);
+      display.pageLine("Radio, name, keys,", TERM_GREY);
+      display.pageLine("channels, settings", TERM_GREY);
+      display.pageLine("stay as they are.", TERM_GREY);
+      display.pageLine("", TERM_WHITE);
+      item(1, "Yes, delete");
+      foot("0-cancel");
+      break;
 
     case PG_REBOOT:
       title("== REBOOT ==");
@@ -2070,9 +2219,27 @@ static void alignLine(char* dst, const char* src, int width, int right) {
         toast("Removed");
       }
       break;
+    case PG_ABOUT:
+      if (k == '1') open(PG_STORAGE);
+      else if (k == '0' || k == TK_ESC || k == TK_ENTER) back();
+      break;
+    case PG_STORAGE:
+      c = menuInput(k, 3);
+      if (c == -1) back();
+      else if (c >= 0) { storage_act = c + 1; open(PG_STORAGE_CONFIRM); }
+      break;
+    case PG_STORAGE_CONFIRM:
+      c = menuInput(k, 1);
+      if (c == -1) back();
+      else if (c == 0) {
+        if (storage_act == 1 || storage_act == 3) clearChats();
+        if (storage_act == 2 || storage_act == 3) clearCache();
+        back();                                            // back to the Storage page, which shows the new sizes
+        toast("Cleared");
+      }
+      break;
     case PG_HEARD:
     case PG_AIRTIME:
-    case PG_ABOUT:
     case PG_CHAN_KEY_SHOW:
       if (k == '0' || k == TK_ESC || k == TK_ENTER) back();
       break;
@@ -2266,6 +2433,7 @@ static void alignLine(char* dst, const char* src, int width, int right) {
     if (pg == PG_SPLASH && millis() > splash_until) leaveSplash();
     if (toast_until && millis() > toast_until) { toast_until = 0; render(); }
     tickRetries();
+    rtcTick();
     if (millis() > next_status) { next_status = millis() + 20000; updateStatus(); }
     if (up.sleep_s && !asleep && millis() - last_input > (unsigned long) up.sleep_s * 1000UL) {
       asleep = true;

@@ -54,8 +54,8 @@
 |:-----------------:|:----------------------:|
 |VCC (+)            |3V3 (OUT)               |
 |GND (-)            |GND                     |
-|SDA (D)            |GPIO 4                  |
-|SCL (C)            |GPIO 5                  |
+|SDA (D)            |GPIO 14                 |
+|SCL (C)            |GPIO 7                  |
 
 ## UI Specifications:
 - The UI is a fork of the original MeshCore firmware.
