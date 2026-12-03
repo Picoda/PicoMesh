@@ -743,21 +743,19 @@ struct Ui {
 
   // ==========================radio staging====================================== 
   void stageLoad() {
-    st.freq = prefs->freq; st.bw = prefs->bw; st.sf = prefs->sf; st.cr = prefs->cr; st.tx = prefs->tx_power_dbm; /*st.default_scope_name = prefs->default_scope_name;*/
+    st.freq = prefs->freq; st.bw = prefs->bw; st.sf = prefs->sf; st.cr = prefs->cr; st.tx = prefs->tx_power_dbm; 
   }
   bool stageDiffers() const {
     return fabsf(st.freq - prefs->freq) > 0.0005f || fabsf(st.bw - prefs->bw) > 0.001f ||
-           st.sf != prefs->sf || st.cr != prefs->cr || st.tx != prefs->tx_power_dbm; /*|| st.default_scope_name != prefs->default_scope_name;*/
+           st.sf != prefs->sf || st.cr != prefs->cr || st.tx != prefs->tx_power_dbm; 
   }
   void stageApply() {
-    prefs->freq = st.freq; prefs->bw = st.bw; prefs->sf = st.sf; prefs->cr = st.cr; prefs->tx_power_dbm = st.tx; /*prefs->default_scope_name = st.default_scope_name;*/
+    prefs->freq = st.freq; prefs->bw = st.bw; prefs->sf = st.sf; prefs->cr = st.cr; prefs->tx_power_dbm = st.tx; 
     the_mesh.savePrefs();
     radio_driver.setParams(prefs->freq, prefs->bw, prefs->sf, prefs->cr);
     radio_driver.setTxPower(prefs->tx_power_dbm);
   }
   // ============================ region scope ================================
-  // Default scope: the region name put on everything this node floods (kept in the node prefs, applied and saved at
-  // once). Chat scope: a name, or "none", for one contact or channel, kept in /ui_scopes. It is applied by ScopeSwap
   void scopeKey(const char* name, uint8_t* key16) {
     char hashtag[40];
     snprintf(hashtag, sizeof(hashtag), "#%s", name);
@@ -942,6 +940,13 @@ struct Ui {
     display.pageLine(b, col);
   }
   void title(const char* t) { centered(t, TERM_GREEN); }
+  void titleBox(const char* t) {                           // the name inside a highlight box exactly as wide as the name
+    char b[TERM_COLS_MAX + 1];
+    int pad = (display.textColumns() - (int) strlen(t)) / 2;
+    if (pad < 0) pad = 0;
+    snprintf(b, sizeof(b), "%*s%s", pad, "", t);
+    display.pageLineBox(b, TERM_WHITE, LS_TITLE);
+  }
   void blockLines(const char* const* lines, int n, int maxrows, uint16_t first_col, uint16_t last_col) {
     int w = 0;
     for (int i = 0; i < n; i++) { int l = strlen(lines[i]); if (l > w) w = l; }
@@ -1213,6 +1218,7 @@ static void alignLine(char* dst, const char* src, int width, int right) {
   void renderThread() {
     static char L[32][TERM_COLS_MAX + 1];
     static uint16_t C[32];
+    static uint8_t S[32], A[32], B[32], PS[32];       // line style, bubble columns, bubble corner flags
     int cols = display.columns() - 1;   // same width wrapInto uses, leaves last column free
     if (cols < 8) cols = 8;
     int tr = display.bodyRows();
@@ -1262,22 +1268,39 @@ static void alignLine(char* dst, const char* src, int width, int right) {
         snprintf(hdr, sizeof(hdr), ">Me %s%s", clk, stt);
       }
       strncpy(blk[bl], hdr, TERM_COLS_MAX); blk[bl][TERM_COLS_MAX] = 0; bl++;
-      bl += wrapInto(&blk[bl], 9, body);
+      bl += wrapInto(&blk[bl], 9, body);               // the message text, wrapped, goes inside a bubble
+      int bw = 0;                                      // bubble width = the longest wrapped line
+      for (int i = 1; i < bl; i++) { int l = (int) strlen(blk[i]); if (l > bw) bw = l; }
+      int pad = (m->dir != 0 && bw < cols) ? cols - bw : 0;     // outgoing bubbles sit against the right edge
       int room = cap - filled;
       int take = bl > room ? room : bl;
-      int start = bl - take;                          // keep the bottom part if the block does not fit
+      int start = bl - take;                           // keep the bottom part if the block does not fit
 
-    for (int i = take - 1; i >= 0; i--) {
-     int dst = cap - 1 - filled - (take - 1 - i);
-     alignLine(L[dst], blk[start + i], cols, m->dir != 0);
-     C[dst] = (start + i == 0) ? hcol : TERM_WHITE;
+      for (int i = take - 1; i >= 0; i--) {
+        int dst = cap - 1 - filled - (take - 1 - i);
+        int idx = start + i;
+        if (idx == 0) {                                // header: plain text, right-aligned for outgoing
+          alignLine(L[dst], blk[0], cols, m->dir != 0);
+          C[dst] = hcol; S[dst] = LS_PLAIN; A[dst] = 0; B[dst] = 0; PS[dst] = 0;
+        } else {                                       // message text inside the bubble
+          int l = (int) strlen(blk[idx]);
+          if (pad + l > TERM_COLS_MAX) l = TERM_COLS_MAX - pad;
+          memset(L[dst], ' ', pad);
+          memcpy(L[dst] + pad, blk[idx], l);
+          L[dst][pad + l] = 0;
+          C[dst] = TERM_WHITE;
+          S[dst] = (m->dir != 0) ? LS_BUBBLE_OUT : LS_BUBBLE_IN;
+          A[dst] = pad; B[dst] = pad + bw;
+          PS[dst] = (idx == 1 ? 1 : 0) | (idx == bl - 1 ? 2 : 0);   // bevel the top of the first line and the bottom of the last
+        }
       }
-
-
       filled += take;
     }
-    title(cv.name);
-    for (int i = cap - filled; i < cap; i++) display.pageLine(L[i], C[i]);
+    titleBox(cv.name);
+    for (int i = cap - filled; i < cap; i++) {
+      if (S[i] == LS_PLAIN) display.pageLine(L[i], C[i]);
+      else display.pageLineBox(L[i], C[i], S[i], A[i], B[i], PS[i]);
+    }
     if (filled == 0) display.pageLine("(no messages)", TERM_GREY);
     foot("1 Rep 2 Quick 3 More");
   }

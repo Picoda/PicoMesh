@@ -98,9 +98,9 @@ static const GFXfont* const FONT_TABLE[FONT_TYPES][3] = {
   { &FreeSansOblique9pt7b, &FreeSansOblique12pt7b, &FreeSansOblique18pt7b },
 };
 
-// Sans and Serif are proportional (a space is a third of an "M"), but the UI lays text out on a character grid:
-// indents, centring, the status bar, highlight boxes and the ASCII-art logos all count in cells. So a proportional
-// font is drawn one glyph per cell, each glyph centred in its cell, which keeps every font aligned the same way.
+/* Sans and Serif are proportional (a space is a third of an "M"),
+UI lays text out on a character grid: indents, centring, the status bar, highlight boxes and the ASCII-art logos all count in cells. 
+So a proportional font is drawn one glyph per cell, each glyph centred in its cell.*/
 static bool isProportional(const GFXfont* f) {
   return f && f->glyph['i' - f->first].xAdvance != f->glyph['M' - f->first].xAdvance;
 }
@@ -270,11 +270,18 @@ void TermDisplay::pageClear() {
 }
 
 void TermDisplay::pageLine(const char* s, uint16_t fg, bool selected) {
+  pageLineBox(s, fg, selected ? LS_SEL : LS_PLAIN);
+}
+
+void TermDisplay::pageLineBox(const char* s, uint16_t fg, uint8_t style, int c0, int c1, uint8_t pos) {
   if (page_n >= ROWS_MAX) return;
   strncpy(page[page_n].text, s, TERM_COLS_MAX);
   page[page_n].text[TERM_COLS_MAX] = 0;
   page[page_n].fg = fg;
-  page[page_n].sel = selected;
+  page[page_n].style = style;
+  page[page_n].c0 = c0 < 0 ? 0 : (c0 > 255 ? 255 : c0);
+  page[page_n].c1 = c1 < 0 ? 0 : (c1 > 255 ? 255 : c1);
+  page[page_n].pos = pos;
   page_n++;
   dirty = true;
 }
@@ -291,20 +298,44 @@ void TermDisplay::pageShow() {
   refresh();
 }
 
-void TermDisplay::drawRow(int r, const char* text, uint16_t fg, uint16_t bg, bool sel) {
+// A filled box with 45 degrees (bevelled). top / bot say which pair of corners is cut,
+// A bubble that spans several rows is bevelled only at its first and its last row.
+static void bevelBox(GFXcanvas16* c, int x, int y, int w, int h, uint16_t col, int r, bool top, bool bot) {
+  if (x < 0) { w += x; x = 0; }
+  if (w <= 0 || h <= 0) return;
+  if (r * 2 > h) r = h / 2;
+  if (r * 2 > w) r = w / 2;
+  int y0 = y + (top ? r : 0), y1 = y + h - (bot ? r : 0);
+  c->fillRect(x, y0, w, y1 - y0, col);
+  for (int i = 0; i < r; i++) {
+    int inset = r - i;                                   // the first row is cut in by r pixels, each next row by one less
+    if (top) c->drawFastHLine(x + inset, y + i, w - 2 * inset, col);
+    if (bot) c->drawFastHLine(x + inset, y + h - 1 - i, w - 2 * inset, col);
+  }
+}
+
+void TermDisplay::drawRow(int r, const char* text, uint16_t fg, uint16_t bg, uint8_t style, uint8_t c0, uint8_t c1, uint8_t pos) {
   if (!ready || r < 0 || r >= ROWS_MAX) return;
-  if (shown_ok[r] && shown_fg[r] == fg && shown_bg[r] == bg && shown_sel[r] == sel && strcmp(shown[r], text) == 0) return;
+  uint32_t key = (uint32_t) style | ((uint32_t) c0 << 8) | ((uint32_t) c1 << 16) | ((uint32_t) pos << 24);
+  if (shown_ok[r] && shown_fg[r] == fg && shown_bg[r] == bg && shown_style[r] == key && strcmp(shown[r], text) == 0) return;
   const ThemeColors& th = THEMES[theme];
   uint16_t pbg = (bg == BAR_BG) ? th.bar : bg;
-  rowc->fillScreen(sel ? 0x0000 : pbg);
+  rowc->fillScreen(style != LS_PLAIN ? 0x0000 : pbg);
   uint16_t pfg = themed(fg);
-  if (sel) {
-    // a highlight box around the words only, not the whole row
-    int i0 = 0, i1 = strlen(text);
-    while (i0 < i1 && text[i0] == ' ') i0++;
-    while (i1 > i0 && text[i1 - 1] == ' ') i1--;
-    rowc->fillRect(margin + i0 * cw - 2, 0, (i1 - i0) * cw + 4, rh, th.sel);
-    pfg = 0x0000;
+  if (style != LS_PLAIN) {
+    uint16_t boxc = th.sel;                              // selection and outgoing bubble: the theme's bright tone
+    if (style == LS_TITLE) boxc = th.acc;                // title: the accent colour
+    else if (style == LS_BUBBLE_IN) boxc = th.bar;       // incoming bubble: the theme's dim tone
+    int i0 = c0, i1 = c1;
+    if (style == LS_SEL || style == LS_TITLE || i1 <= i0) {          // box just the words of the line
+      i0 = 0; i1 = strlen(text);
+      while (i0 < i1 && text[i0] == ' ') i0++;
+      while (i1 > i0 && text[i1 - 1] == ' ') i1--;
+    }
+    int rr = rh >= 14 ? 3 : (rh >= 10 ? 2 : 1);          // bevel size in pixels, smaller for small rows
+    bool whole = (style == LS_SEL || style == LS_TITLE);
+    bevelBox(rowc, margin + i0 * cw - 2, 0, (i1 - i0) * cw + 4, rh, boxc, rr, whole || (pos & 1), whole || (pos & 2));
+    if (style != LS_BUBBLE_IN) pfg = 0x0000;             // text on the bright boxes is black
   }
   rowc->setTextColor(pfg);
 
@@ -326,7 +357,7 @@ void TermDisplay::drawRow(int r, const char* text, uint16_t fg, uint16_t bg, boo
   shown[r][TERM_COLS_MAX] = 0;
   shown_fg[r] = fg;
   shown_bg[r] = bg;
-  shown_sel[r] = sel;
+  shown_style[r] = key;
   shown_ok[r] = true;
 }
 
@@ -346,7 +377,7 @@ void TermDisplay::refresh() {
   for (int i = 0; i < trows; i++) {
     if (i < page_n) {
       snprintf(buf, sizeof(buf), "%*s%.*s", ind, "", cols - ind, page[i].text);
-      drawRow(1 + i, buf, page[i].sel ? 0x0000 : page[i].fg, 0x0000, page[i].sel);
+      drawRow(1 + i, buf, page[i].fg, 0x0000, page[i].style, page[i].c0 + ind, page[i].c1 + ind, page[i].pos);
     } else {
       drawRow(1 + i, "", TERM_WHITE, 0x0000);
     }

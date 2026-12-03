@@ -33,9 +33,14 @@
 enum TermFont { FONT_PIXEL = 0, FONT_MONO, FONT_MONO_BOLD, FONT_MONO_ITALIC, FONT_MONO_BOLD_ITALIC, FONT_SERIF, FONT_SERIF_BOLD, FONT_SERIF_ITALIC, FONT_SANS, FONT_SANS_BOLD, FONT_SANS_ITALIC, FONT_TYPES };
 enum TermTheme { THEME_WHITE = 0, THEME_GREEN, THEME_AMBER, THEME_CYAN, THEME_COUNT };
 
+// How a page line is highlighted. LS_SEL and LS_TITLE put a bevelled box around the words of the line;
+// the bubbles box an explicit range of columns (c0..c1) so every line of one message gets the same width.
+// Colours come from the theme: selection = bright tone, title = accent, incoming bubble = dim tone, outgoing = bright tone.
+enum LineStyle { LS_PLAIN = 0, LS_SEL, LS_TITLE, LS_BUBBLE_IN, LS_BUBBLE_OUT };
+
 class TermDisplay : public DisplayDriver {
   static const int ROWS_MAX = 32;
-  struct PageLine { char text[TERM_COLS_MAX + 1]; uint16_t fg; bool sel; };
+  struct PageLine { char text[TERM_COLS_MAX + 1]; uint16_t fg; uint8_t style, c0, c1, pos; };
 
   PageLine page[ROWS_MAX];
   int page_n = 0;
@@ -60,10 +65,10 @@ class TermDisplay : public DisplayDriver {
 
   char shown[ROWS_MAX][TERM_COLS_MAX + 1];
   uint16_t shown_fg[ROWS_MAX], shown_bg[ROWS_MAX];
-  bool shown_sel[ROWS_MAX];
+  uint32_t shown_style[ROWS_MAX];           // style, box columns and corner flags of the row on screen
   bool shown_ok[ROWS_MAX];
 
-  void drawRow(int r, const char* text, uint16_t fg, uint16_t bg, bool sel = false);
+  void drawRow(int r, const char* text, uint16_t fg, uint16_t bg, uint8_t style = LS_PLAIN, uint8_t c0 = 0, uint8_t c1 = 0, uint8_t pos = 3);
   void applyFont();
   void applyBacklight();
   uint16_t themed(uint16_t c) const;
@@ -109,6 +114,8 @@ public:
   void pageClear();
   void pageIndent(int n) { page_indent = n < 0 ? 0 : n; dirty = true; }
   void pageLine(const char* s, uint16_t fg = TERM_WHITE, bool selected = false);
+  // A highlighted line. c0..c1 = columns of the box (0,0 = just the words); pos bit 0 = bevel the top, bit 1 = the bottom.
+  void pageLineBox(const char* s, uint16_t fg, uint8_t style, int c0 = 0, int c1 = 0, uint8_t pos = 3);
   void pageFooter(const char* s, uint16_t fg = TERM_GREY);
   void pageShow();                          // mark for redraw and draw now
   void refresh();                           // draw changed rows (cheap when nothing changed)

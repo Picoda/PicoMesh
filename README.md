@@ -52,7 +52,7 @@
 
 | RTC DS3231 Module | RaspberryPi<br>Pico 1 |
 |:-----------------:|:----------------------:|
-|VCC (+)            |3V3 (OUT)               |
+|VCC (+)            |3V3 (OUT) (4.7kΩ PD)->SDA   |
 |GND (-)            |GND                     |
 |SDA (D)            |GPIO 14                 |
 |SCL (C)            |GPIO 7                  |
@@ -100,6 +100,7 @@
 
 ## PicoMesh TO-DO
 * [X] ~~*Add Default Region-Scope settings.*~~ [2026-11-29]
+* [X] ~~*Cleanup chat thread rendering*~~ [2026-12-03]
 * [ ]  Add Discover Nodes and Sensors settings.
 * [ ] Contacts Auto-add settings. 
 * [ ] Radio system monitoring and logging tools.
