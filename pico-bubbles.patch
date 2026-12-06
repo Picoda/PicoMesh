@@ -1,0 +1,216 @@
+diff --git a/examples/companion_radio/ui-term/TermDisplay.cpp b/examples/companion_radio/ui-term/TermDisplay.cpp
+index 45a4edd4..80cbb6ca 100644
+--- a/examples/companion_radio/ui-term/TermDisplay.cpp
++++ b/examples/companion_radio/ui-term/TermDisplay.cpp
+@@ -270,11 +270,18 @@ void TermDisplay::pageClear() {
+ }
+ 
+ void TermDisplay::pageLine(const char* s, uint16_t fg, bool selected) {
++  pageLineBox(s, fg, selected ? LS_SEL : LS_PLAIN);
++}
++
++void TermDisplay::pageLineBox(const char* s, uint16_t fg, uint8_t style, int c0, int c1, uint8_t pos) {
+   if (page_n >= ROWS_MAX) return;
+   strncpy(page[page_n].text, s, TERM_COLS_MAX);
+   page[page_n].text[TERM_COLS_MAX] = 0;
+   page[page_n].fg = fg;
+-  page[page_n].sel = selected;
++  page[page_n].style = style;
++  page[page_n].c0 = c0 < 0 ? 0 : (c0 > 255 ? 255 : c0);
++  page[page_n].c1 = c1 < 0 ? 0 : (c1 > 255 ? 255 : c1);
++  page[page_n].pos = pos;
+   page_n++;
+   dirty = true;
+ }
+@@ -291,20 +298,44 @@ void TermDisplay::pageShow() {
+   refresh();
+ }
+ 
+-void TermDisplay::drawRow(int r, const char* text, uint16_t fg, uint16_t bg, bool sel) {
++// A filled box with its corners cut off at 45 degrees (bevelled). top / bot say which pair of corners is cut,
++// so a bubble that spans several rows is bevelled only at its first and its last row.
++static void bevelBox(GFXcanvas16* c, int x, int y, int w, int h, uint16_t col, int r, bool top, bool bot) {
++  if (x < 0) { w += x; x = 0; }
++  if (w <= 0 || h <= 0) return;
++  if (r * 2 > h) r = h / 2;
++  if (r * 2 > w) r = w / 2;
++  int y0 = y + (top ? r : 0), y1 = y + h - (bot ? r : 0);
++  c->fillRect(x, y0, w, y1 - y0, col);
++  for (int i = 0; i < r; i++) {
++    int inset = r - i;                                   // the first row is cut in by r pixels, each next row by one less
++    if (top) c->drawFastHLine(x + inset, y + i, w - 2 * inset, col);
++    if (bot) c->drawFastHLine(x + inset, y + h - 1 - i, w - 2 * inset, col);
++  }
++}
++
++void TermDisplay::drawRow(int r, const char* text, uint16_t fg, uint16_t bg, uint8_t style, uint8_t c0, uint8_t c1, uint8_t pos) {
+   if (!ready || r < 0 || r >= ROWS_MAX) return;
+-  if (shown_ok[r] && shown_fg[r] == fg && shown_bg[r] == bg && shown_sel[r] == sel && strcmp(shown[r], text) == 0) return;
++  uint32_t key = (uint32_t) style | ((uint32_t) c0 << 8) | ((uint32_t) c1 << 16) | ((uint32_t) pos << 24);
++  if (shown_ok[r] && shown_fg[r] == fg && shown_bg[r] == bg && shown_style[r] == key && strcmp(shown[r], text) == 0) return;
+   const ThemeColors& th = THEMES[theme];
+   uint16_t pbg = (bg == BAR_BG) ? th.bar : bg;
+-  rowc->fillScreen(sel ? 0x0000 : pbg);
++  rowc->fillScreen(style != LS_PLAIN ? 0x0000 : pbg);
+   uint16_t pfg = themed(fg);
+-  if (sel) {
+-    // a highlight box around the words only, not the whole row
+-    int i0 = 0, i1 = strlen(text);
+-    while (i0 < i1 && text[i0] == ' ') i0++;
+-    while (i1 > i0 && text[i1 - 1] == ' ') i1--;
+-    rowc->fillRect(margin + i0 * cw - 2, 0, (i1 - i0) * cw + 4, rh, th.sel);
+-    pfg = 0x0000;
++  if (style != LS_PLAIN) {
++    uint16_t boxc = th.sel;                              // selection and outgoing bubble: the theme's bright tone
++    if (style == LS_TITLE) boxc = th.acc;                // title: the accent colour
++    else if (style == LS_BUBBLE_IN) boxc = th.bar;       // incoming bubble: the theme's dim tone
++    int i0 = c0, i1 = c1;
++    if (style == LS_SEL || style == LS_TITLE || i1 <= i0) {          // box just the words of the line
++      i0 = 0; i1 = strlen(text);
++      while (i0 < i1 && text[i0] == ' ') i0++;
++      while (i1 > i0 && text[i1 - 1] == ' ') i1--;
++    }
++    int rr = rh >= 14 ? 3 : (rh >= 10 ? 2 : 1);          // bevel size in pixels, smaller for small rows
++    bool whole = (style == LS_SEL || style == LS_TITLE);
++    bevelBox(rowc, margin + i0 * cw - 2, 0, (i1 - i0) * cw + 4, rh, boxc, rr, whole || (pos & 1), whole || (pos & 2));
++    if (style != LS_BUBBLE_IN) pfg = 0x0000;             // text on the bright boxes is black
+   }
+   rowc->setTextColor(pfg);
+ 
+@@ -326,7 +357,7 @@ void TermDisplay::drawRow(int r, const char* text, uint16_t fg, uint16_t bg, boo
+   shown[r][TERM_COLS_MAX] = 0;
+   shown_fg[r] = fg;
+   shown_bg[r] = bg;
+-  shown_sel[r] = sel;
++  shown_style[r] = key;
+   shown_ok[r] = true;
+ }
+ 
+@@ -346,7 +377,7 @@ void TermDisplay::refresh() {
+   for (int i = 0; i < trows; i++) {
+     if (i < page_n) {
+       snprintf(buf, sizeof(buf), "%*s%.*s", ind, "", cols - ind, page[i].text);
+-      drawRow(1 + i, buf, page[i].sel ? 0x0000 : page[i].fg, 0x0000, page[i].sel);
++      drawRow(1 + i, buf, page[i].fg, 0x0000, page[i].style, page[i].c0 + ind, page[i].c1 + ind, page[i].pos);
+     } else {
+       drawRow(1 + i, "", TERM_WHITE, 0x0000);
+     }
+diff --git a/examples/companion_radio/ui-term/TermDisplay.h b/examples/companion_radio/ui-term/TermDisplay.h
+index ce143472..6f88b81a 100644
+--- a/examples/companion_radio/ui-term/TermDisplay.h
++++ b/examples/companion_radio/ui-term/TermDisplay.h
+@@ -33,9 +33,14 @@
+ enum TermFont { FONT_PIXEL = 0, FONT_MONO, FONT_MONO_BOLD, FONT_MONO_ITALIC, FONT_MONO_BOLD_ITALIC, FONT_SERIF, FONT_SERIF_BOLD, FONT_SERIF_ITALIC, FONT_SANS, FONT_SANS_BOLD, FONT_SANS_ITALIC, FONT_TYPES };
+ enum TermTheme { THEME_WHITE = 0, THEME_GREEN, THEME_AMBER, THEME_CYAN, THEME_COUNT };
+ 
++// How a page line is highlighted. LS_SEL and LS_TITLE put a bevelled box around the words of the line;
++// the bubbles box an explicit range of columns (c0..c1) so every line of one message gets the same width.
++// Colours come from the theme: selection = bright tone, title = accent, incoming bubble = dim tone, outgoing = bright tone.
++enum LineStyle { LS_PLAIN = 0, LS_SEL, LS_TITLE, LS_BUBBLE_IN, LS_BUBBLE_OUT };
++
+ class TermDisplay : public DisplayDriver {
+   static const int ROWS_MAX = 32;
+-  struct PageLine { char text[TERM_COLS_MAX + 1]; uint16_t fg; bool sel; };
++  struct PageLine { char text[TERM_COLS_MAX + 1]; uint16_t fg; uint8_t style, c0, c1, pos; };
+ 
+   PageLine page[ROWS_MAX];
+   int page_n = 0;
+@@ -60,10 +65,10 @@ class TermDisplay : public DisplayDriver {
+ 
+   char shown[ROWS_MAX][TERM_COLS_MAX + 1];
+   uint16_t shown_fg[ROWS_MAX], shown_bg[ROWS_MAX];
+-  bool shown_sel[ROWS_MAX];
++  uint32_t shown_style[ROWS_MAX];           // style, box columns and corner flags of the row on screen
+   bool shown_ok[ROWS_MAX];
+ 
+-  void drawRow(int r, const char* text, uint16_t fg, uint16_t bg, bool sel = false);
++  void drawRow(int r, const char* text, uint16_t fg, uint16_t bg, uint8_t style = LS_PLAIN, uint8_t c0 = 0, uint8_t c1 = 0, uint8_t pos = 3);
+   void applyFont();
+   void applyBacklight();
+   uint16_t themed(uint16_t c) const;
+@@ -109,6 +114,8 @@ public:
+   void pageClear();
+   void pageIndent(int n) { page_indent = n < 0 ? 0 : n; dirty = true; }
+   void pageLine(const char* s, uint16_t fg = TERM_WHITE, bool selected = false);
++  // A highlighted line. c0..c1 = columns of the box (0,0 = just the words); pos bit 0 = bevel the top, bit 1 = the bottom.
++  void pageLineBox(const char* s, uint16_t fg, uint8_t style, int c0 = 0, int c1 = 0, uint8_t pos = 3);
+   void pageFooter(const char* s, uint16_t fg = TERM_GREY);
+   void pageShow();                          // mark for redraw and draw now
+   void refresh();                           // draw changed rows (cheap when nothing changed)
+diff --git a/examples/companion_radio/ui-term/UITask.cpp b/examples/companion_radio/ui-term/UITask.cpp
+index 789a889f..05bd35b6 100644
+--- a/examples/companion_radio/ui-term/UITask.cpp
++++ b/examples/companion_radio/ui-term/UITask.cpp
+@@ -942,6 +942,13 @@ struct Ui {
+     display.pageLine(b, col);
+   }
+   void title(const char* t) { centered(t, TERM_GREEN); }
++  void titleBox(const char* t) {                           // the name inside a highlight box exactly as wide as the name
++    char b[TERM_COLS_MAX + 1];
++    int pad = (display.textColumns() - (int) strlen(t)) / 2;
++    if (pad < 0) pad = 0;
++    snprintf(b, sizeof(b), "%*s%s", pad, "", t);
++    display.pageLineBox(b, TERM_WHITE, LS_TITLE);
++  }
+   void blockLines(const char* const* lines, int n, int maxrows, uint16_t first_col, uint16_t last_col) {
+     int w = 0;
+     for (int i = 0; i < n; i++) { int l = strlen(lines[i]); if (l > w) w = l; }
+@@ -1213,6 +1220,7 @@ static void alignLine(char* dst, const char* src, int width, int right) {
+   void renderThread() {
+     static char L[32][TERM_COLS_MAX + 1];
+     static uint16_t C[32];
++    static uint8_t S[32], A[32], B[32], PS[32];       // line style, bubble columns, bubble corner flags
+     int cols = display.columns() - 1;   // same width wrapInto uses, leaves last column free
+     if (cols < 8) cols = 8;
+     int tr = display.bodyRows();
+@@ -1262,22 +1270,39 @@ static void alignLine(char* dst, const char* src, int width, int right) {
+         snprintf(hdr, sizeof(hdr), ">Me %s%s", clk, stt);
+       }
+       strncpy(blk[bl], hdr, TERM_COLS_MAX); blk[bl][TERM_COLS_MAX] = 0; bl++;
+-      bl += wrapInto(&blk[bl], 9, body);
++      bl += wrapInto(&blk[bl], 9, body);               // the message text, wrapped, goes inside a bubble
++      int bw = 0;                                      // bubble width = the longest wrapped line
++      for (int i = 1; i < bl; i++) { int l = (int) strlen(blk[i]); if (l > bw) bw = l; }
++      int pad = (m->dir != 0 && bw < cols) ? cols - bw : 0;     // outgoing bubbles sit against the right edge
+       int room = cap - filled;
+       int take = bl > room ? room : bl;
+-      int start = bl - take;                          // keep the bottom part if the block does not fit
+-
+-    for (int i = take - 1; i >= 0; i--) {
+-     int dst = cap - 1 - filled - (take - 1 - i);
+-     alignLine(L[dst], blk[start + i], cols, m->dir != 0);
+-     C[dst] = (start + i == 0) ? hcol : TERM_WHITE;
++      int start = bl - take;                           // keep the bottom part if the block does not fit
++
++      for (int i = take - 1; i >= 0; i--) {
++        int dst = cap - 1 - filled - (take - 1 - i);
++        int idx = start + i;
++        if (idx == 0) {                                // header: plain text, right-aligned for outgoing
++          alignLine(L[dst], blk[0], cols, m->dir != 0);
++          C[dst] = hcol; S[dst] = LS_PLAIN; A[dst] = 0; B[dst] = 0; PS[dst] = 0;
++        } else {                                       // message text inside the bubble
++          int l = (int) strlen(blk[idx]);
++          if (pad + l > TERM_COLS_MAX) l = TERM_COLS_MAX - pad;
++          memset(L[dst], ' ', pad);
++          memcpy(L[dst] + pad, blk[idx], l);
++          L[dst][pad + l] = 0;
++          C[dst] = TERM_WHITE;
++          S[dst] = (m->dir != 0) ? LS_BUBBLE_OUT : LS_BUBBLE_IN;
++          A[dst] = pad; B[dst] = pad + bw;
++          PS[dst] = (idx == 1 ? 1 : 0) | (idx == bl - 1 ? 2 : 0);   // bevel the top of the first line and the bottom of the last
++        }
+       }
+-
+-
+       filled += take;
+     }
+-    title(cv.name);
+-    for (int i = cap - filled; i < cap; i++) display.pageLine(L[i], C[i]);
++    titleBox(cv.name);
++    for (int i = cap - filled; i < cap; i++) {
++      if (S[i] == LS_PLAIN) display.pageLine(L[i], C[i]);
++      else display.pageLineBox(L[i], C[i], S[i], A[i], B[i], PS[i]);
++    }
+     if (filled == 0) display.pageLine("(no messages)", TERM_GREY);
+     foot("1 Rep 2 Quick 3 More");
+   }

@@ -7,6 +7,7 @@
   #include <LittleFS.h>
   #include <helpers/ArduinoHelpers.h>
   #include <helpers/ui/MomentaryButton.h>
+  #include "../MyMesh.h"        // the_mesh and DataStore (AbstractUITask.h no longer includes it)
   extern DataStore store;       // defined in main.cpp
   extern StdRNG fast_rng;       // defined in main.cpp
 #endif
@@ -232,6 +233,23 @@ struct Ui {
   unsigned long splash_until = 0, toast_until = 0, last_input = 0, next_status = 0;
   char toast_txt[28];
   const char* send_err = NULL;
+
+  // Recently heard adverts. Upstream removed MyMesh::getRecentlyHeard(), so the UI keeps its own short list,
+  // filled from the discovered-contact callback (the same hook upstream's own UI uses).
+  struct Heard { char name[32]; uint32_t ts; uint8_t hops; };
+  Heard heard[8];
+  int heard_next = 0;
+  void noteHeard(const ContactInfo& c, uint8_t path_len) {
+    uint32_t t = rtc_clock.getCurrentTime();
+    if (!t) t = 1;
+    int slot = -1;
+    for (int i = 0; i < 8; i++) { if (heard[i].ts && strcmp(heard[i].name, c.name) == 0) { slot = i; break; } }
+    if (slot < 0) { slot = heard_next; heard_next = (heard_next + 1) % 8; }
+    strncpy(heard[slot].name, c.name, sizeof(heard[slot].name) - 1);
+    heard[slot].name[sizeof(heard[slot].name) - 1] = 0;
+    heard[slot].ts = t;
+    heard[slot].hops = path_len;
+  }
   int storage_act = 0;             // 1 = chats, 2 = cache, 3 = both (what the confirm page will delete)
   char men[MENTION_MAX][24];
   int men_n = 0;
@@ -272,7 +290,14 @@ struct Ui {
   // ================================== small helpers ============================================
   static const char* cstr(const char* s) { return s ? s : ""; }
 
-  int utcOffsetSecs() const { return (int) prefs->tz_offset * 3600; }
+  int utcOffsetSecs() const { return (int) (prefs->tz_offset * 3600.0f); }      // tz_offset is a float now (e.g. 9.5)
+  void fmtTz(char* out, size_t n) {
+    float t = prefs->tz_offset;
+    int whole = (int) t;
+    int tenth = (int) ((t - whole) * 10.0f + (t < 0 ? -0.5f : 0.5f));
+    if (tenth < 0) tenth = -tenth;
+    if (tenth) snprintf(out, n, "UTC%+d.%d", whole, tenth); else snprintf(out, n, "UTC%+d", whole);
+  }
   const char* nameForEdit() const { return strcmp(prefs->node_name, "NONAME") == 0 ? "" : prefs->node_name; }
 
   // Pico with DS3231 keeps failing, need to try another module and recheck RTC helpers in this UI.
@@ -1364,7 +1389,7 @@ static void alignLine(char* dst, const char* src, int width, int right) {
       localTime(d, mo, y, h, mi);
       snprintf(b, sizeof(b), "%02d-%02d-%04d %02d:%02d", d, mo, y, h, mi);
       display.pageLine(b, TERM_YELLOW);
-      snprintf(b, sizeof(b), "UTC%+d", (int) prefs->tz_offset);
+      fmtTz(b, sizeof(b));
       display.pageLine(b, TERM_GREY);
       item(1, "Set time");
       item(2, "Time zone");
@@ -1566,13 +1591,18 @@ static void alignLine(char* dst, const char* src, int width, int right) {
 
     case PG_HEARD: {
       title("== HEARD NEARBY ==");
-      static AdvertPath heard[8];
-      int n = the_mesh.getRecentlyHeard(heard, 8);
+      int ord[8], n = 0;
+      for (int i = 0; i < 8; i++) {                    // newest first
+        if (!heard[i].ts) continue;
+        int j = n++;
+        while (j > 0 && heard[ord[j - 1]].ts < heard[i].ts) { ord[j] = ord[j - 1]; j--; }
+        ord[j] = i;
+      }
       if (n == 0) display.pageLine("(nothing yet)", TERM_GREY);
-      for (int i = 0; i < n && i < 8; i++) {
+      for (int i = 0; i < n; i++) {
         char ago[12];
-        fmtAgo(ago, sizeof(ago), heard[i].recv_timestamp);
-        snprintf(b, sizeof(b), "%s %s", heard[i].name[0] ? heard[i].name : "?", ago);
+        fmtAgo(ago, sizeof(ago), heard[ord[i]].ts);
+        snprintf(b, sizeof(b), "%s %s", heard[ord[i]].name[0] ? heard[ord[i]].name : "?", ago);
         display.pageLine(b, TERM_WHITE);
       }
       foot("0-back");
@@ -1699,7 +1729,9 @@ static void alignLine(char* dst, const char* src, int width, int right) {
 
     case PG_TZ:
       title("== TIME ZONE ==");
-      snprintf(b, sizeof(b), "  UTC%+d", (int) prefs->tz_offset);
+      char z[16];
+      fmtTz(z, sizeof(z));
+      snprintf(b, sizeof(b), "  %s", z);
       display.pageLine(b, TERM_YELLOW);
       item(1, "+1 hour");
       item(2, "-1 hour");
@@ -2527,8 +2559,10 @@ static void alignLine(char* dst, const char* src, int width, int right) {
 static Ui ui;
 
 // ---------------------------------------------------------------- UITask glue
-void UITask::begin(DisplayDriver* disp, SensorManager* sensors, NodePrefs* node_prefs) {
+void UITask::begin(DisplayDriver* disp, SensorManager* sensors, NodePrefs* node_prefs, MultiSerialInterface* serial,
+                   BaseChatMesh* mesh, uint32_t ble_pin, const char* ver, const char* build_date) {
   ui.task = this;
+  _interfaceManager = serial;           // kept for AbstractUITask::hasConnection() and friends
   ui.begin(node_prefs);
 }
 
@@ -2546,6 +2580,7 @@ void UITask::onChannelMessageRecv(mesh::Packet* pkt, ChannelDetails& channel_det
 }
 
 void UITask::onDiscoveredContact(ContactInfo& contact, bool is_new, uint8_t path_len, const uint8_t* path) {
+  ui.noteHeard(contact, path_len);
   ui.cidx_valid = false;
   if (ui.pg == PG_CONTACTS || ui.pg == PG_CONTACT_LIST || ui.pg == PG_HEARD) ui.render();
 }

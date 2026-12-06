@@ -14,6 +14,7 @@ SensorManager sensors;
 
 #ifdef PICO_TERM_UI
   TermDisplay display;
+  UITask ui_task(&board, &display);
 #endif
 
 bool radio_init() {

@@ -11,6 +11,8 @@
 #ifdef PICO_TERM_UI
   #include <TermDisplay.h>
   extern TermDisplay display;
+  #include <UITask.h>        // the terminal UI, found through -I examples/companion_radio/ui-term
+  extern UITask ui_task;     // upstream's main.cpp expects the variant to provide it
 #endif
 
 extern PicoBoard board;
